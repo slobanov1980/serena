@@ -4,9 +4,11 @@ Provides Python specific instantiation of the LanguageServer class. Contains var
 # SPDX-License-Identifier: MIT
 
 import logging
+import pathlib
 import re
+import sys
 import threading
-from typing import cast
+from typing import Any, cast
 
 from overrides import override
 
@@ -59,7 +61,81 @@ class PyrightServer(SolidLanguageServer):
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or dirname in ["venv", "__pycache__"]
 
+    def _discover_default_python_path(self, python_cfg: dict[str, Any]) -> str | None:
+        rel_bin = pathlib.Path("Scripts") / "python.exe" if sys.platform == "win32" else pathlib.Path("bin") / "python"
+        venv_path = python_cfg.get("venvPath")
+        venv_name = python_cfg.get("venv")
+        if isinstance(venv_path, str) and isinstance(venv_name, str) and venv_path and venv_name:
+            candidate = pathlib.Path(venv_path) / venv_name / rel_bin
+            if candidate.exists():
+                return str(candidate)
+        local_venv_python = pathlib.Path(self.repository_root_path) / ".venv" / rel_bin
+        if local_venv_python.exists():
+            return str(local_venv_python)
+        return None
+
+    def _build_workspace_configuration(self) -> dict[str, dict[str, Any]]:
+        custom = self._custom_settings.settings if hasattr(self, "_custom_settings") else {}
+        python_cfg: dict[str, Any] = {}
+        analysis_cfg: dict[str, Any] = {}
+        pyright_cfg: dict[str, Any] = {}
+
+        if isinstance(custom.get("python"), dict):
+            python_cfg.update(custom["python"])
+        if isinstance(custom.get("analysis"), dict):
+            analysis_cfg.update(custom["analysis"])
+        if isinstance(custom.get("python.analysis"), dict):
+            analysis_cfg.update(custom["python.analysis"])
+        if isinstance(custom.get("pyright"), dict):
+            pyright_cfg.update(custom["pyright"])
+
+        for key in ("pythonPath", "venvPath", "venv"):
+            if key in custom and custom[key] is not None:
+                python_cfg[key] = custom[key]
+
+        analysis_keys = (
+            "extraPaths",
+            "autoSearchPaths",
+            "useLibraryCodeForTypes",
+            "diagnosticMode",
+            "openFilesOnly",
+            "typeCheckingMode",
+            "diagnosticSeverityOverrides",
+            "stubPath",
+            "typeshedPaths",
+            "include",
+            "exclude",
+            "ignore",
+            "reportMissingImports",
+        )
+        overrides = dict(analysis_cfg.get("diagnosticSeverityOverrides") or {})
+        for key in analysis_keys:
+            if key in custom and custom[key] is not None:
+                if key == "reportMissingImports":
+                    overrides.setdefault("reportMissingImports", custom[key])
+                else:
+                    analysis_cfg[key] = custom[key]
+        if "reportMissingImports" in analysis_cfg:
+            overrides.setdefault("reportMissingImports", analysis_cfg.pop("reportMissingImports"))
+        if overrides:
+            analysis_cfg["diagnosticSeverityOverrides"] = overrides
+
+        if "pythonPath" not in python_cfg:
+            discovered = self._discover_default_python_path(python_cfg)
+            if discovered is not None:
+                python_cfg["pythonPath"] = discovered
+
+        analysis_cfg.setdefault("autoSearchPaths", True)
+        return {
+            "python": python_cfg,
+            "python.analysis": analysis_cfg,
+            "pyright": pyright_cfg,
+        }
+
     def _create_base_initialize_params(self) -> dict:
+        config_sections = self._build_workspace_configuration()
+        overrides = config_sections["python.analysis"].get("diagnosticSeverityOverrides", {})
+        missing_imports_sev = overrides.get("reportMissingImports", "error")
         initialize_params = {
             "initializationOptions": {
                 "exclude": [
@@ -70,10 +146,11 @@ class PyrightServer(SolidLanguageServer):
                     "**/dist",
                     "**/.pixi",
                 ],
-                "reportMissingImports": "error",
+                "reportMissingImports": missing_imports_sev,
             },
             "capabilities": {
                 "workspace": {
+                    "configuration": True,
                     "workspaceEdit": {"documentChanges": True},
                     "didChangeConfiguration": {"dynamicRegistration": True},
                     "didChangeWatchedFiles": {"dynamicRegistration": True},
@@ -202,8 +279,31 @@ class PyrightServer(SolidLanguageServer):
                 if not self.found_source_files:
                     self.analysis_complete.set()
 
+        def workspace_configuration_handler(params: dict) -> list[Any]:
+            sections = self._build_workspace_configuration()
+            results: list[Any] = []
+            for item in params.get("items", []):
+                section = item.get("section", "") if isinstance(item, dict) else ""
+                if not section:
+                    results.append({"python": {**sections["python"], "analysis": sections["python.analysis"]}, "pyright": sections["pyright"]})
+                elif section in sections:
+                    results.append(dict(sections[section]))
+                elif section.startswith("python.analysis."):
+                    key = section[len("python.analysis.") :]
+                    results.append(sections["python.analysis"].get(key))
+                elif section.startswith("python."):
+                    key = section[len("python.") :]
+                    results.append(sections["python"].get(key))
+                elif section.startswith("pyright."):
+                    key = section[len("pyright.") :]
+                    results.append(sections["pyright"].get(key))
+                else:
+                    results.append({})
+            return results
+
         # Set up notification handlers
         self.server.on_request("client/registerCapability", do_nothing)
+        self.server.on_request("workspace/configuration", workspace_configuration_handler)
         self.server.on_notification("language/status", do_nothing)
         self.server.on_notification("window/logMessage", window_log_message)
         self.server.on_request("workspace/executeClientCommand", execute_client_command_handler)

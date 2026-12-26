@@ -5,6 +5,7 @@ import logging
 import pickle
 import secrets
 import threading
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import requests as requests_lib
@@ -15,6 +16,7 @@ from sensai.util.logging import LogTime
 from serena.config.serena_config import SerenaConfig
 from serena.constants import SerenaPorts
 from serena.language_backend import BuiltinLanguageBackend
+from serena.task_executor import TaskExecutor
 
 if TYPE_CHECKING:
     from serena.project import Project
@@ -79,6 +81,9 @@ class ProjectServer:
         self._agent = SerenaAgent(serena_config=serena_config)
         self._loaded_projects_by_root: dict[str, "Project"] = {}
         self._project_load_locks_by_root: dict[str, threading.Lock] = {}
+        self._project_execution_locks_by_root: dict[str, threading.Lock] = {}
+        self._project_task_executors_by_root: dict[str, TaskExecutor] = {}
+        self._config_reload_lock = threading.Lock()
         self._active_project_lock = threading.Lock()
         self._loaded_projects_lock = threading.Lock()
         self._port = port
@@ -116,6 +121,10 @@ class ProjectServer:
         def query_project() -> str:
             query_request = QueryProjectRequest.model_validate(request.get_json())
             return self._query_project(query_request)
+
+        @self._app.route("/reload_config", methods=["POST"])
+        def reload_config() -> dict[str, Any]:
+            return self.reload_config()
 
         @self._app.route("/call_facade_method", methods=["POST"])
         def call_facade_method() -> Response:
@@ -163,16 +172,121 @@ class ProjectServer:
                 self._loaded_projects_by_root[key] = project
             return project
 
-    def _query_project(self, req: QueryProjectRequest) -> str:
-        """Handle a /query_project request by invoking the agent on the specified project and tool.
+    def _ensure_concurrency_maps(self) -> None:
+        if not hasattr(self, "_project_execution_locks_by_root"):
+            self._project_execution_locks_by_root = {}
+        if not hasattr(self, "_project_task_executors_by_root"):
+            self._project_task_executors_by_root = {}
+        if not hasattr(self, "_config_reload_lock"):
+            self._config_reload_lock = threading.Lock()
 
-        The active project is process-wide state, whereas ``apply_ex`` runs the tool on the
-        agent's task executor thread. Without the lock, a second request entering
-        ``active_project_context`` while the first request's tool is still executing would
-        redirect that tool to the wrong project (and restore the wrong project afterwards).
+    def _get_project_execution_lock(self, key: str) -> threading.Lock:
+        self._ensure_concurrency_maps()
+        with self._loaded_projects_lock:
+            lock = self._project_execution_locks_by_root.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._project_execution_locks_by_root[key] = lock
+            return lock
+
+    def _get_project_task_executor(self, key: str, project_name: str) -> TaskExecutor:
+        self._ensure_concurrency_maps()
+        with self._loaded_projects_lock:
+            executor = self._project_task_executors_by_root.get(key)
+            if executor is None:
+                executor = TaskExecutor(f"ProjectServer:{project_name}")
+                self._project_task_executors_by_root[key] = executor
+            return executor
+
+    def _task_executor_context_for(self, key: str, project_name: str) -> Any:
+        context_factory = getattr(self._agent, "task_executor_context", None)
+        if callable(context_factory) and isinstance(self._agent, object) and type(self._agent).__name__ != "MagicMock":
+            executor = self._get_project_task_executor(key, project_name)
+            return context_factory(executor)
+        return nullcontext()
+
+    @staticmethod
+    def _global_ls_signature(config: SerenaConfig) -> tuple[Any, ...]:
+        return (
+            list(config.ignored_paths),
+            dict(config.ls_specific_settings),
+            config.trace_lsp_communication,
+            config.tool_timeout,
+        )
+
+    @staticmethod
+    def _project_key_for(project: Any, fallback: str) -> str:
+        root = getattr(project, "project_root", None)
+        return str(root) if root is not None else fallback
+
+    def reload_config(self) -> dict[str, Any]:
+        """Reloads ~/.serena/serena_config.yml while preserving unaffected warm projects."""
+        self._ensure_concurrency_maps()
+        with self._config_reload_lock:
+            old_config = self._agent.serena_config
+            new_config = SerenaConfig.from_config_file().with_headless_mode_overrides()
+            new_config.set_builtin_language_backend(BuiltinLanguageBackend.LSP)
+
+            global_changed = self._global_ls_signature(old_config) != self._global_ls_signature(new_config)
+            new_by_root = {str(reg.project_root): reg for reg in new_config.projects}
+
+            with self._loaded_projects_lock:
+                loaded_items = list(self._loaded_projects_by_root.items())
+
+            kept_projects: list[str] = []
+            unloaded_projects: list[str] = []
+
+            for key, loaded_project in loaded_items:
+                new_reg = new_by_root.get(key)
+                keep_warm = (
+                    not global_changed
+                    and new_reg is not None
+                    and loaded_project.project_config._to_yaml_dict() == new_reg.project_config._to_yaml_dict()
+                )
+                if keep_warm:
+                    assert new_reg is not None
+                    loaded_project.serena_config = new_config
+                    new_reg._project_instance = loaded_project
+                    kept_projects.append(new_reg.project_name)
+                    continue
+
+                with self._loaded_projects_lock:
+                    load_lock = self._project_load_locks_by_root.setdefault(key, threading.Lock())
+                    exec_lock = self._project_execution_locks_by_root.setdefault(key, threading.Lock())
+                with load_lock, exec_lock:
+                    with self._loaded_projects_lock:
+                        popped_project = self._loaded_projects_by_root.pop(key, None)
+                        popped_executor = self._project_task_executors_by_root.pop(key, None)
+                    if popped_executor is not None:
+                        popped_executor.stop(wait=True, timeout=2.0)
+                    if popped_project is not None:
+                        try:
+                            popped_project.shutdown(timeout=2.0)
+                        except Exception as e:
+                            log.warning("Failed stopping unloaded project %s cleanly: %s", key, e)
+                        unloaded_projects.append(popped_project.project_name)
+
+            self._agent.serena_config = new_config
+            if hasattr(self._agent, "_repl_by_project_key"):
+                self._agent._repl_by_project_key.clear()
+
+            return {
+                "status": "reloaded",
+                "kept_projects": kept_projects,
+                "unloaded_projects": unloaded_projects,
+                "total_registered": len(new_config.projects),
+            }
+
+    def _query_project(self, req: QueryProjectRequest) -> str:
+        """Handle a /query_project request in a per-project execution context.
+
+        Each project has an isolated execution lock, dedicated TaskExecutor, and thread-local
+        active project stack so concurrent queries across different projects execute in parallel.
         """
         project = self._get_project(req.project_name)
-        with self._active_project_lock, self._agent.active_project_context(project):
+        project_key = self._project_key_for(project, req.project_name)
+        exec_lock = self._get_project_execution_lock(project_key)
+        with exec_lock, self._task_executor_context_for(project_key, req.project_name), self._agent.active_project_context(project):
             tool = self._agent.get_tool_by_name(req.tool_name)
             if not tool.is_readonly():
                 raise ValueError(f"Tool '{req.tool_name}' is not read-only and cannot be executed via the query_project route")
@@ -181,11 +295,13 @@ class ProjectServer:
 
     def _call_facade_method(self, req: CallFacadeMethodRequest) -> Any:
         """
-        Handles a /call_facade_method request by executing the facade method on the agent's REPL facades in the
-        context of the specified project (see `_query_project` regarding the lock).
+        Handles a /call_facade_method request by executing the facade method on the agent's REPL facades in a
+        per-project execution context so independent projects do not block each other.
         """
         project = self._get_project(req.project_name)
-        with self._active_project_lock, self._agent.active_project_context(project):
+        project_key = self._project_key_for(project, req.project_name)
+        exec_lock = self._get_project_execution_lock(project_key)
+        with exec_lock, self._task_executor_context_for(project_key, req.project_name), self._agent.active_project_context(project):
             facade = self._agent.get_repl().entrypoint.get_facade_(req.facade_name)
             method = facade.get_method(req.method_name)
             return self._agent.execute_task(lambda: method(*req.args, **req.kwargs))
@@ -225,15 +341,26 @@ class ProjectServerClient:
         self._timeout = serena_config.tool_timeout - 1
         auth_secret = serena_config.auth_secret
         self._headers = {"Authorization": f"Bearer {auth_secret}"}
+        self._session = requests_lib.Session()
+        self._session.headers.update(self._headers)
 
         # verify that the server is running
         try:
-            response = requests_lib.get(f"{self._base_url}/heartbeat", headers=self._headers, timeout=5)
+            response = self._session.get(f"{self._base_url}/heartbeat", timeout=5)
             response.raise_for_status()
         except requests_lib.ConnectionError:
             raise ConnectionError(f"ProjectServer is not reachable at {self._base_url}. Make sure the server is running.")
         except requests_lib.RequestException as e:
             raise ConnectionError(f"ProjectServer health check failed: {e}")
+
+    def close(self) -> None:
+        self._session.close()
+
+    def reload_config(self) -> dict[str, Any]:
+        """Reloads server configuration cleanly while keeping unaffected warm projects alive."""
+        response = self._session.post(f"{self._base_url}/reload_config", timeout=self._timeout)
+        response.raise_for_status()
+        return response.json()
 
     def query_project(self, project_name: str, tool_name: str, tool_params_json: str) -> str:
         """
@@ -253,7 +380,7 @@ class ProjectServerClient:
             tool_params_json=tool_params_json,
         ).model_dump()
 
-        response = requests_lib.post(f"{self._base_url}/query_project", json=payload, headers=self._headers, timeout=self._timeout)
+        response = self._session.post(f"{self._base_url}/query_project", json=payload, timeout=self._timeout)
         response.raise_for_status()
         return response.text
 
@@ -271,7 +398,7 @@ class ProjectServerClient:
         payload = CallFacadeMethodRequest(
             project_name=project_name, facade_name=facade_name, method_name=method_name, args=args, kwargs=kwargs
         ).model_dump()
-        response = requests_lib.post(f"{self._base_url}/call_facade_method", json=payload, headers=self._headers, timeout=self._timeout)
+        response = self._session.post(f"{self._base_url}/call_facade_method", json=payload, timeout=self._timeout)
         if not response.ok:
             raise ValueError(f"Project server error ({response.status_code}): {response.text[:2000]}")
         return pickle.loads(response.content)

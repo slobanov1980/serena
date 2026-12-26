@@ -37,7 +37,7 @@ def authenticated_server(project_server: ProjectServer, monkeypatch: pytest.Monk
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong-secret", "test-shared-secret", "Bearer café"])
-@pytest.mark.parametrize("path", ["/heartbeat", "/query_project"])
+@pytest.mark.parametrize("path", ["/heartbeat", "/query_project", "/reload_config"])
 def test_project_server_rejects_invalid_credentials(authenticated_server: ProjectServer, authorization: str | None, path: str) -> None:
     # unauthorized requests are rejected even before query payload validation
     headers = {} if authorization is None else {"Authorization": authorization}
@@ -190,43 +190,34 @@ def test_concurrent_lookups_load_each_project_only_once(project_server: ProjectS
     project.create_language_server_manager.assert_called_once_with()
 
 
-def test_concurrent_queries_serialize_active_project_context(project_server: ProjectServer) -> None:
+def test_concurrent_queries_run_in_parallel_across_projects(project_server: ProjectServer) -> None:
     first_query_started = threading.Event()
-    second_lookup_finished = threading.Event()
     allow_first_query_to_finish = threading.Event()
-    state_lock = threading.Lock()
-    state: dict[str, str | None] = {"active_project": None}
-
-    def get_project(project_name: str) -> str:
-        if project_name == "second":
-            second_lookup_finished.set()
-        return project_name
+    thread_local = threading.local()
 
     @contextmanager
     def active_project_context(project: str) -> Iterator[None]:
-        with state_lock:
-            assert state["active_project"] is None
-            state["active_project"] = project
+        stack = getattr(thread_local, "stack", [])
+        stack.append(project)
+        thread_local.stack = stack
         try:
             yield
         finally:
-            with state_lock:
-                state["active_project"] = None
+            stack.pop()
 
     def apply_tool(hold: bool = False) -> str:
         if hold:
             first_query_started.set()
             assert allow_first_query_to_finish.wait(timeout=5)
-        with state_lock:
-            active_project = state["active_project"]
-        assert active_project is not None
-        return active_project
+        stack = getattr(thread_local, "stack", [])
+        assert stack, "Expected active project in thread-local stack"
+        return stack[-1]
 
     tool = MagicMock()
     tool.is_readonly.return_value = True
     tool.apply_ex.side_effect = apply_tool
     server = cast(Any, project_server)
-    server._get_project = MagicMock(side_effect=get_project)
+    server._get_project = MagicMock(side_effect=lambda name: name)
     agent = cast(Any, project_server._agent)
     agent.active_project_context.side_effect = active_project_context
     agent.get_tool_by_name.return_value = tool
@@ -237,7 +228,53 @@ def test_concurrent_queries_serialize_active_project_context(project_server: Pro
         first_future = executor.submit(project_server._query_project, first_request)
         assert first_query_started.wait(timeout=1)
         second_future = executor.submit(project_server._query_project, second_request)
-        assert second_lookup_finished.wait(timeout=1)
+
+        try:
+            assert second_future.result(timeout=1) == "second"
+        finally:
+            allow_first_query_to_finish.set()
+
+        assert first_future.result(timeout=1) == "first"
+
+
+def test_concurrent_queries_serialize_within_same_project(project_server: ProjectServer) -> None:
+    first_query_started = threading.Event()
+    allow_first_query_to_finish = threading.Event()
+    in_flight = {"count": 0}
+    in_flight_lock = threading.Lock()
+
+    @contextmanager
+    def active_project_context(project: str) -> Iterator[None]:
+        yield
+
+    def apply_tool(hold: bool = False) -> str:
+        with in_flight_lock:
+            assert in_flight["count"] == 0, "Same-project queries must serialize"
+            in_flight["count"] += 1
+        try:
+            if hold:
+                first_query_started.set()
+                assert allow_first_query_to_finish.wait(timeout=5)
+            return "same"
+        finally:
+            with in_flight_lock:
+                in_flight["count"] -= 1
+
+    tool = MagicMock()
+    tool.is_readonly.return_value = True
+    tool.apply_ex.side_effect = apply_tool
+    server = cast(Any, project_server)
+    server._get_project = MagicMock(side_effect=lambda name: name)
+    agent = cast(Any, project_server._agent)
+    agent.active_project_context.side_effect = active_project_context
+    agent.get_tool_by_name.return_value = tool
+    first_request = QueryProjectRequest(project_name="same", tool_name="read_file", tool_params_json='{"hold": true}')
+    second_request = QueryProjectRequest(project_name="same", tool_name="read_file", tool_params_json="{}")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(project_server._query_project, first_request)
+        assert first_query_started.wait(timeout=1)
+        second_future = executor.submit(project_server._query_project, second_request)
 
         try:
             with pytest.raises(FutureTimeoutError):
@@ -245,5 +282,103 @@ def test_concurrent_queries_serialize_active_project_context(project_server: Pro
         finally:
             allow_first_query_to_finish.set()
 
-        assert first_future.result(timeout=1) == "first"
-        assert second_future.result(timeout=1) == "second"
+        assert first_future.result(timeout=1) == "same"
+        assert second_future.result(timeout=1) == "same"
+
+
+def test_reload_config_keeps_unchanged_warm_projects_and_shuts_down_removed_ones(
+    project_server: ProjectServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept_root = Path("/kept").resolve()
+    removed_root = Path("/removed").resolve()
+    changed_root = Path("/changed").resolve()
+
+    def _make_loaded(root: Path, name: str, yaml_dict: dict[str, Any]) -> MagicMock:
+        proj = MagicMock()
+        proj.project_root = str(root)
+        proj.project_name = name
+        proj.project_config._to_yaml_dict.return_value = yaml_dict
+        return proj
+
+    kept_project = _make_loaded(kept_root, "kept", {"project_name": "kept", "ignored_paths": []})
+    removed_project = _make_loaded(removed_root, "removed", {"project_name": "removed"})
+    changed_project = _make_loaded(changed_root, "changed", {"project_name": "changed", "ignored_paths": ["old/**"]})
+
+    old_cfg = SerenaConfig().with_headless_mode_overrides()
+    new_cfg = SerenaConfig().with_headless_mode_overrides()
+    kept_reg = MagicMock(project_root=kept_root, project_name="kept")
+    kept_reg.project_config._to_yaml_dict.return_value = {"project_name": "kept", "ignored_paths": []}
+    changed_reg = MagicMock(project_root=changed_root, project_name="changed")
+    changed_reg.project_config._to_yaml_dict.return_value = {"project_name": "changed", "ignored_paths": ["new/**"]}
+    new_cfg.projects = [kept_reg, changed_reg]
+
+    project_server._agent.serena_config = old_cfg
+    project_server._loaded_projects_by_root = {
+        str(kept_root): kept_project,
+        str(removed_root): removed_project,
+        str(changed_root): changed_project,
+    }
+    monkeypatch.setattr(SerenaConfig, "from_config_file", classmethod(lambda cls: new_cfg))
+
+    result = project_server.reload_config()
+
+    assert result["status"] == "reloaded"
+    assert result["kept_projects"] == ["kept"]
+    assert set(result["unloaded_projects"]) == {"removed", "changed"}
+    assert result["total_registered"] == 2
+    assert list(project_server._loaded_projects_by_root.keys()) == [str(kept_root)]
+    assert kept_project.serena_config is new_cfg
+    kept_project.shutdown.assert_not_called()
+    removed_project.shutdown.assert_called_once_with(timeout=2.0)
+    changed_project.shutdown.assert_called_once_with(timeout=2.0)
+
+
+def test_real_agent_thread_local_active_project_and_task_executor_isolation() -> None:
+    from serena.agent import SerenaAgent
+    from serena.task_executor import TaskExecutor
+
+    agent = SerenaAgent.__new__(SerenaAgent)
+    agent._active_project = None
+    agent._gui_log_viewer = None
+    agent._dashboard_manager = None
+    agent._task_executor = TaskExecutor("DefaultAgentExec")
+    exec_a = TaskExecutor("ExecA")
+    exec_b = TaskExecutor("ExecB")
+    proj_a = MagicMock(project_name="projA", project_root="/projA")
+    proj_b = MagicMock(project_name="projB", project_root="/projB")
+
+    a_started = threading.Event()
+    release_a = threading.Event()
+
+    def run_a() -> str:
+        with agent.task_executor_context(exec_a), agent.active_project_context(proj_a):
+            def inner() -> str:
+                a_started.set()
+                assert release_a.wait(timeout=5)
+                active = agent.get_active_project()
+                assert active is proj_a
+                return active.project_name
+
+            return agent.execute_task(inner, name="taskA", logged=False)
+
+    def run_b() -> str:
+        with agent.task_executor_context(exec_b), agent.active_project_context(proj_b):
+            def inner() -> str:
+                active = agent.get_active_project()
+                assert active is proj_b
+                return active.project_name
+
+            return agent.execute_task(inner, name="taskB", logged=False)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(run_a)
+            assert a_started.wait(timeout=1)
+            fut_b = pool.submit(run_b)
+            assert fut_b.result(timeout=1) == "projB"
+            release_a.set()
+            assert fut_a.result(timeout=1) == "projA"
+    finally:
+        agent._task_executor.stop(wait=True, timeout=2.0)
+        exec_a.stop(wait=True, timeout=2.0)
+        exec_b.stop(wait=True, timeout=2.0)

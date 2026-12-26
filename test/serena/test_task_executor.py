@@ -124,3 +124,17 @@ def test_task_executor_cancellation_via_task_info(executor):
         pass
     end_time = time.time()
     assert (end_time - start_time) < 9, "Cancelled task did not stop in time"
+
+
+def test_task_executor_wakes_without_idle_sleep_and_stops_cleanly() -> None:
+    exec_inst = TaskExecutor("ConditionWakeExecutor")
+    try:
+        time.sleep(0.05)  # allow worker thread to block on condition
+        t0 = time.perf_counter()
+        result = exec_inst.execute_task(lambda: 42, logged=False)
+        elapsed = time.perf_counter() - t0
+        assert result == 42
+        assert elapsed < 0.05, f"Expected condition wakeup <50ms, took {elapsed:.3f}s"
+    finally:
+        exec_inst.stop(wait=True, timeout=1.0)
+        assert not exec_inst._task_executor_thread.is_alive()

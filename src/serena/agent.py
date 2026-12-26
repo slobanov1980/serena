@@ -12,7 +12,7 @@ import subprocess
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -613,6 +613,9 @@ class SerenaAgent:
             if necessary.
         """
         self._active_project: Project | None = None  # NOTE: field name used in __del__
+        self._active_project_thread_local = threading.local()
+        self._repl_lock = threading.Lock()
+        self._repl_by_project_key: dict[str, SerenaRepl] = {}
         self._project_activation_callback = project_activation_callback
         self._project_activation_error: str | None = project_activation_error
         self._gui_log_viewer: Optional["GuiLogViewer"] = None
@@ -918,6 +921,35 @@ class SerenaAgent:
     def get_agent_interface(self) -> AgentInterface:
         return self._agent_interface
 
+    def _get_thread_local_state(self) -> threading.local:
+        local = getattr(self, "_active_project_thread_local", None)
+        if local is None:
+            local = threading.local()
+            self._active_project_thread_local = local
+        return local
+
+    def _get_thread_project_stack(self) -> list[Project]:
+        local = self._get_thread_local_state()
+        stack = getattr(local, "active_project_stack", None)
+        if stack is None:
+            stack = []
+            local.active_project_stack = stack
+        return stack
+
+    def _get_thread_executor_stack(self) -> list[TaskExecutor]:
+        local = self._get_thread_local_state()
+        stack = getattr(local, "task_executor_stack", None)
+        if stack is None:
+            stack = []
+            local.task_executor_stack = stack
+        return stack
+
+    def _get_current_task_executor(self) -> TaskExecutor:
+        stack = self._get_thread_executor_stack()
+        if stack:
+            return stack[-1]
+        return self._task_executor
+
     def get_current_tasks(self) -> list[TaskExecutor.TaskInfo]:
         """
         Gets the list of tasks currently running or queued for execution.
@@ -925,7 +957,7 @@ class SerenaAgent:
 
         :return: the list of tasks in the execution order (running task first)
         """
-        return self._task_executor.get_current_tasks()
+        return self._get_current_task_executor().get_current_tasks()
 
     def get_last_executed_task(self) -> TaskExecutor.TaskInfo | None:
         """
@@ -933,11 +965,12 @@ class SerenaAgent:
 
         :return: the last executed task info or None if no task has been executed yet
         """
-        return self._task_executor.get_last_executed_task()
+        return self._get_current_task_executor().get_last_executed_task()
 
     def get_language_server_manager(self) -> LanguageServerManager | None:
-        if self._active_project is not None:
-            return self._active_project.language_server_manager
+        active_project = self.get_active_project()
+        if active_project is not None:
+            return active_project.language_server_manager
         return None
 
     def get_language_server_manager_or_raise(self) -> LanguageServerManager:
@@ -1017,8 +1050,11 @@ class SerenaAgent:
 
     def get_active_project(self) -> Project | None:
         """
-        :return: the active project or None if no project is active
+        :return: the active project (including any thread-local override) or None if no project is active
         """
+        stack = self._get_thread_project_stack()
+        if stack:
+            return stack[-1]
         return self._active_project
 
     def get_active_project_or_raise(self) -> Project:
@@ -1184,8 +1220,9 @@ class SerenaAgent:
         """
         :return: the memory manager for the active project (if any) or a global memory manager if no project is active
         """
-        if self._active_project is not None:
-            return self._active_project.memory_manager
+        active_project = self.get_active_project()
+        if active_project is not None:
+            return active_project.memory_manager
         else:
             return self._create_global_memory_manager()
 
@@ -1351,6 +1388,8 @@ class SerenaAgent:
 
         # reset members that depend on the active tools, so that they are re-created on demand with the new active tools
         self._repl = None
+        if hasattr(self, "_repl_by_project_key"):
+            self._repl_by_project_key.clear()
         self._prompt_params = None
 
         # check if a tool was activated that is not in the exposed tool set and issue a warning if so
@@ -1376,27 +1415,44 @@ class SerenaAgent:
             Facade.from_api(ExternalProjectsApi(self), api_scope, stats, is_optional=True),
         ]
 
+    def _build_repl(self, active_project: Project | None) -> SerenaRepl:
+        api_scope = ApiScope()
+        api_scope.process(self.serena_config)
+        api_scope.process(self._context)
+        for mode in self._active_modes.get_modes():
+            api_scope.process(mode)
+        if active_project is not None:
+            api_scope.process(active_project.project_config)
+            if active_project.project_config.read_only:
+                api_scope.exclude_editing()
+        if not self._is_dashboard_openable(self.serena_config):
+            api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))
+
+        facades = self.create_default_facade_list(api_scope) + self._language_backend.create_facades(self, api_scope)
+        return SerenaRepl(facades, self._repl_facade_method_usage_stats)
+
     def get_repl(self) -> SerenaRepl:
         """
         :return: the REPL instance for this agent, creating it if necessary
         """
-        if self._repl is None:
-            # determine API scope
-            api_scope = ApiScope()
-            api_scope.process(self.serena_config)
-            api_scope.process(self._context)
-            for mode in self._active_modes.get_modes():
-                api_scope.process(mode)
-            if self._active_project:
-                api_scope.process(self._active_project.project_config)
-                if self._active_project.project_config.read_only:
-                    api_scope.exclude_editing()
-            if not self._is_dashboard_openable(self.serena_config):
-                api_scope.process(NamedApiInclusionDefinition(name="Dashboard", excluded_apis=["cfg.open_dashboard"]))
+        lock = getattr(self, "_repl_lock", None) or nullcontext()
+        with lock:
+            active_project = self.get_active_project()
+            if active_project is not None and active_project is not self._active_project:
+                cache = getattr(self, "_repl_by_project_key", None)
+                if cache is None:
+                    cache = {}
+                    self._repl_by_project_key = cache
+                proj_key = str(active_project.project_root)
+                repl = cache.get(proj_key)
+                if repl is None:
+                    repl = self._build_repl(active_project)
+                    cache[proj_key] = repl
+                return repl
 
-            facades = self.create_default_facade_list(api_scope) + self._language_backend.create_facades(self, api_scope)
-            self._repl = SerenaRepl(facades, self._repl_facade_method_usage_stats)
-        return self._repl
+            if self._repl is None:
+                self._repl = self._build_repl(self._active_project)
+            return self._repl
 
     def get_repl_facade_method_usage_stats(self) -> ReplFacadeMethodUsageStats:
         """
@@ -1417,11 +1473,26 @@ class SerenaAgent:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the task object, through which the task's future result can be accessed
         """
-        return self._task_executor.issue_task(task, name=name, logged=logged, timeout=timeout)
+        project_stack = self._get_thread_project_stack()
+        project_override = project_stack[-1] if project_stack else None
+        executor = self._get_current_task_executor()
+
+        if project_override is not None:
+            raw_task = task
+
+            def _scoped_task() -> T:
+                with self.active_project_context(project_override), self.task_executor_context(executor):
+                    return raw_task()
+
+            task_to_run: Callable[[], T] = _scoped_task
+        else:
+            task_to_run = task
+
+        return executor.issue_task(task_to_run, name=name, logged=logged, timeout=timeout)
 
     def execute_task(self, task: Callable[[], T], name: str | None = None, logged: bool = True, timeout: float | None = None) -> T:
         """
-        Executes the given task synchronously via the agent's task executor.
+        Executes the given task synchronously via the active task executor.
         This is useful for tasks that need to be executed immediately and whose results are needed right away.
 
         :param task: the task to execute
@@ -1430,7 +1501,8 @@ class SerenaAgent:
         :param timeout: the maximum time to wait for task completion in seconds, or None to wait indefinitely
         :return: the result of the task execution
         """
-        return self._task_executor.execute_task(task, name=name, logged=logged, timeout=timeout)
+        task_obj = self.issue_task(task, name=name, logged=logged, timeout=timeout)
+        return task_obj.result(timeout=timeout)
 
     def _task_completion_callback(self) -> None:
         """
@@ -1746,13 +1818,25 @@ class SerenaAgent:
     @contextmanager
     def active_project_context(self, project: Project) -> Iterator[None]:
         """
-        Context manager for temporarily setting/overriding the active project
+        Thread-scoped context manager for temporarily setting/overriding the active project.
 
-        :param project: the project to be active
+        :param project: the project to be active in the current execution thread
         """
-        original_project = self._active_project
-        self._active_project = project
+        stack = self._get_thread_project_stack()
+        stack.append(project)
         try:
             yield
         finally:
-            self._active_project = original_project
+            stack.pop()
+
+    @contextmanager
+    def task_executor_context(self, task_executor: TaskExecutor) -> Iterator[None]:
+        """
+        Thread-scoped context manager for routing tasks to a dedicated executor (e.g., per-project execution).
+        """
+        stack = self._get_thread_executor_stack()
+        stack.append(task_executor)
+        try:
+            yield
+        finally:
+            stack.pop()
